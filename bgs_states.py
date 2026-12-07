@@ -6,6 +6,11 @@ leaves the result in OUTPUT_FILE; update_google_sheet.py attaches it to the uplo
 Cell format: "<first-slot states or None> | Pending: ... | Other: ... | 2nd: ..."
 Only the controlling faction is shown, plus first-slot states of a secondary faction
 that owns a large-pad port which buys mined goods.
+
+EDSM's station list is often behind on new colony stations: Dodec starports with no type,
+the old construction type ("Planetary Outpost"), no market, or missing altogether. So
+station type and market come from Spansh where it has them, and stations only Spansh
+knows are added.
 """
 import json
 import os
@@ -17,6 +22,7 @@ import requests
 
 EDSM_FACTIONS_URL = 'https://www.edsm.net/api-system-v1/factions'
 EDSM_STATIONS_URL = 'https://www.edsm.net/api-system-v1/stations'
+SPANSH_DUMP_URL = 'https://spansh.co.uk/api/dump/{id64}'
 OUTPUT_FILE = os.path.join('auto_capture_outputs', 'bgs_states.json')
 
 MAX_AGE = timedelta(hours=12)   # ignore a lookup left over from an earlier run
@@ -25,8 +31,9 @@ REQUEST_TIMEOUT = 15
 TOTAL_BUDGET = 300              # seconds; stop and keep what we have after this
 
 FIRST_SLOT_STATES = {'boom', 'bust', 'investment', 'expansion', 'civil liberty'}
+# EDSM calls a Dodec "Dodec" (or gives no type yet); Spansh calls it "Dodec Starport"
 LARGE_PORT_TYPES = {'coriolis starport', 'orbis starport', 'ocellus starport',
-                    'asteroid base', 'planetary port'}
+                    'dodec starport', 'dodec', 'asteroid base', 'planetary port'}
 MINED_GOODS_ECONOMIES = {'industrial', 'refinery', 'high tech', 'tourism'}
 
 
@@ -59,6 +66,53 @@ def _good_port_owners(stations):
                 and economies & MINED_GOODS_ECONOMIES):
             owners.add(faction)
     return owners
+
+
+def _spansh_stations_by_name(dump):
+    system = (dump or {}).get('system') or {}
+    stations = list(system.get('stations') or [])
+    for body in system.get('bodies') or []:
+        stations += body.get('stations') or []
+    return {str(st['name']).lower(): st for st in stations if st.get('name')}
+
+
+def _spansh_economies(sp):
+    """Primary and secondary economy of a Spansh station (Spansh only gives weights for the rest)."""
+    primary = sp.get('primaryEconomy')
+    rest = sorted(((w, e) for e, w in (sp.get('economies') or {}).items() if e != primary), reverse=True)
+    return primary, (rest[0][1] if rest else None)
+
+
+def merge_spansh_stations(stations, spansh_dump):
+    """Merge a Spansh system dump into EDSM's station list (in place; returns the list).
+
+    Spansh wins on station type and market. EDSM keeps its economy and owner, which are
+    only taken from Spansh when EDSM has none, or for stations EDSM doesn't list at all.
+    """
+    stations = stations if stations is not None else []
+    by_name = _spansh_stations_by_name(spansh_dump)
+    seen = set()
+    for st in stations:
+        key = str(st.get('name') or '').lower()
+        sp = by_name.get(key)
+        if not sp:
+            continue
+        seen.add(key)
+        st['type'] = sp.get('type') or st.get('type')
+        if sp.get('services') is not None:
+            st['haveMarket'] = 'Market' in sp['services']
+        if not st.get('economy'):
+            st['economy'], st['secondEconomy'] = _spansh_economies(sp)
+        if not (st.get('controllingFaction') or {}).get('name') and sp.get('controllingFaction'):
+            st['controllingFaction'] = {'name': sp['controllingFaction']}
+    for key, sp in by_name.items():
+        if key not in seen:
+            economy, second = _spansh_economies(sp)
+            stations.append({'name': sp['name'], 'type': sp.get('type'),
+                             'haveMarket': 'Market' in (sp.get('services') or []),
+                             'economy': economy, 'secondEconomy': second,
+                             'controllingFaction': {'name': sp.get('controllingFaction')}})
+    return stations
 
 
 def format_bgs_states(data, stations=None):
@@ -94,9 +148,9 @@ def format_bgs_states(data, stations=None):
     return text
 
 
-def _get_json(url, system_name):
-    resp = requests.get(url, params={'systemName': system_name, 'showHistory': 0},
-                        headers={'User-Agent': 'powerplay-parser'}, timeout=REQUEST_TIMEOUT)
+def _get_json(url, system_name=None):
+    params = {'systemName': system_name, 'showHistory': 0} if system_name else None
+    resp = requests.get(url, params=params, headers={'User-Agent': 'powerplay-parser'}, timeout=REQUEST_TIMEOUT)
     if resp.status_code == 429:
         raise _RateLimited()
     resp.raise_for_status()
@@ -121,7 +175,15 @@ def fetch_bgs_states(system_names, budget=TOTAL_BUDGET):
                 controller = (data.get('controllingFaction') or {}).get('name')
                 if _faction_names_with_first_slot_states(data, controller):
                     time.sleep(REQUEST_DELAY)
-                    stations = (_get_json(EDSM_STATIONS_URL, name) or {}).get('stations')
+                    edsm = _get_json(EDSM_STATIONS_URL, name) or {}
+                    stations = edsm.get('stations')
+                    if edsm.get('id64'):
+                        try:
+                            time.sleep(REQUEST_DELAY)
+                            stations = merge_spansh_stations(
+                                stations, _get_json(SPANSH_DUMP_URL.format(id64=edsm['id64'])))
+                        except (requests.RequestException, ValueError, AttributeError, _RateLimited):
+                            pass   # keep EDSM's station list as it is
             text = format_bgs_states(data, stations)
             if text is not None:
                 states[name.lower()] = text
